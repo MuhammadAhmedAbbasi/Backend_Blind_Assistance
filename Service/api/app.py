@@ -3,6 +3,8 @@ from fastapi.responses import JSONResponse
 from fastapi import APIRouter
 import logging
 from Service.model_service.detection_new import blind_algo
+from Service.common.image_input import read_upload
+from Service.common.safety import InferenceBusy, InferenceTimeout
 router = APIRouter(
     prefix = "/blind",
     tags = ["blind"]
@@ -16,8 +18,7 @@ async def detect_objects(
     glasses_mode: str  = Form(...)
 ):
     try:
-        print(glasses_mode)
-        image_bytes = await file.read()
+        image_bytes = await read_upload(file)
         obstacles = await blind_algo.image_processing(
             image_bytes=image_bytes,
             glasses_mode=glasses_mode,
@@ -30,6 +31,12 @@ async def detect_objects(
             'resized_image': obstacles.resized_image,
             'mode_selection': obstacles.mode_selection,
             'medicine_info': obstacles.medicine_info})
+    except HTTPException:
+        raise
+    except InferenceBusy as e:
+        raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
+    except InferenceTimeout as e:
+        raise HTTPException(status_code=504, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception:

@@ -8,7 +8,12 @@ import os
 import logging
 from collections import defaultdict, deque
 import time
-from Service.config import audio_save_path, file_save_path
+from Service.config import (
+    audio_save_path, file_save_path, blind_guidance_mode, drug_detection_mode,
+)
+from Service.common.safety import (
+    LIMITS, InferenceBusy, InferenceTimeout, StaleFrameError,
+)
 from Service.logs.log import logger
 from datetime import datetime
 
@@ -21,12 +26,9 @@ base_path = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 file_path = os.path.join(base_path, file_save_path)
 audio_path = os.path.join(base_path, audio_save_path)
 
-# Ensure save directories exist
-os.makedirs(file_path, exist_ok=True)
-os.makedirs(audio_path, exist_ok=True) 
-
-# Per-client message queues
+# Existing integration names and wire fields are intentionally retained.
 client_queues = defaultdict(lambda: deque(maxlen=1))
+
 
 async def send_heartbeat(websocket):
     while True:
@@ -42,87 +44,95 @@ async def send_heartbeat(websocket):
             }
             message = json.dumps(heartbeat_message)
             await websocket.send(message)
-            logger.info(" Heartbeat sent (心跳包已发送)")
-
         except websockets.exceptions.ConnectionClosed:
-            logger.info(" Connection closed during heartbeat (心跳时连接已关闭)")
             break
-        except Exception as e:
-            logger.error(f" Error sending heartbeat (发送心跳错误): {str(e)}")
         await asyncio.sleep(HEARTBEAT_INTERVAL)
 
 
 async def blind_glasses_handler(websocket):
     heartbeat_task = None
     client_id = id(websocket)
-    
     count = 1
+    if len(client_queues) >= LIMITS.max_websocket_clients:
+        await websocket.close(code=1013, reason="Connection capacity reached")
+        return
+    # Reserve a client slot before the first await.
+    client_queues[client_id]
+    frame_ready = asyncio.Event()
+    frame_received_at = time.monotonic()
+    receiver_task = None
+    processing_task = None
 
-    try:
-        
-        heartbeat_task = asyncio.create_task(send_heartbeat(websocket))
-        logger.info(f" Connection established with device {websocket.remote_address} (已与设备建立连接)")
-            
+    async def receive_messages():
+        nonlocal count, frame_received_at
         async for data in websocket:
             try:
-                my_own_start_T = time.time()
+                my_own_start_T = time.monotonic()
                 message = json.loads(data)
-                logger.info(f" Message received from {websocket.remote_address} (收到消息) | client_id={client_id}")
+                if not isinstance(message, dict):
+                    raise ValueError("Message must be a JSON object")
                 start_t = message.get("send_time")
                 if start_t:
                     try:
                         start_t = float(start_t)
-
-                        # Convert ms → seconds if too large
-                        if start_t > 1e12:  
+                        if start_t > 1e12:
                             start_t /= 1000.0
-
                         latency_up = time.time() - start_t
-                        logger.info(
-                            f" Client→Server latency: {latency_up:.3f}s | 客户端到服务器延迟: {latency_up:.3f}秒"
-                        )
-                    except Exception as e:
-                        logger.warning(f" Could not parse send_time (无法解析 send_time): {e}")
-                else:
-                    logger.warning(" No send_time in message; cannot compute latency (消息缺少 send_time，无法计算延迟)")
-                parsing_duration = time.time() - my_own_start_T
-                logger.info(f" Server parsing time: {parsing_duration:.3f}s | 服务器解析时间: {parsing_duration:.3f}秒")
-
-                code_processing_time = time.time()
-                # Extract mode early
+                        logger.debug("Client-to-server latency: %.3fs", latency_up)
+                    except (ValueError, TypeError, OverflowError):
+                        logger.warning("Could not parse send_time")
+                parsing_duration = time.monotonic() - my_own_start_T
                 mode = message.get("mode", "default")
-                logger.info(f"The mode received is : {mode}")
-
-                # Append the incoming message once
-                # Keep only the newest frame for live guidance; stale frames are dropped.
+                if not isinstance(mode, str) or mode not in {blind_guidance_mode, drug_detection_mode}:
+                    raise ValueError("Invalid mode selected")
+                image_base64 = message.get("image")
+                if not isinstance(image_base64, str) or not image_base64:
+                    raise ValueError("No image data received")
+                if len(image_base64) > 4 * ((LIMITS.max_upload_bytes + 2) // 3):
+                    raise ValueError("Image exceeds the upload size limit")
+                # Validate before replacing a valid pending frame.
+                image_bytes = base64.b64decode(image_base64, validate=True)
+                if not image_bytes:
+                    raise ValueError("No image data received")
+                if len(image_bytes) > LIMITS.max_upload_bytes:
+                    raise ValueError("Image exceeds the upload size limit")
                 client_queues[client_id].clear()
                 client_queues[client_id].append(message)
+                frame_received_at = time.monotonic()
+                count += 1
+                frame_ready.set()
+            except json.JSONDecodeError:
+                error_msg = "Invalid JSON format"
+                await websocket.send(json.dumps({"error": error_msg}))
+            except base64.binascii.Error:
+                error_msg = "Invalid base64 image data"
+                await websocket.send(json.dumps({"error": error_msg}))
+            except (ValueError, TypeError) as e:
+                await websocket.send(json.dumps({"error": str(e)}))
 
-                logger.info(f"Total messages in clients are: {len(client_queues[client_id])}")
-                # Process the newest message.
-                raw_message = client_queues[client_id].popleft()
-
-                # Decode image bytes from raw message
+    async def process_messages():
+        while True:
+            await frame_ready.wait()
+            frame_ready.clear()
+            if not client_queues[client_id]:
+                continue
+            raw_message = client_queues[client_id].popleft()
+            raw_count = count
+            expires_at = frame_received_at + LIMITS.max_frame_age_seconds
+            code_processing_time = time.monotonic()
+            try:
                 image_base64 = raw_message.get("image")
-                if not image_base64:
-                    error_msg = "No image data received"
-                    logger.warning(error_msg)
-                    await websocket.send(json.dumps({"error": error_msg}))
-                    continue
-
-                image_bytes = base64.b64decode(image_base64)
+                image_bytes = base64.b64decode(image_base64, validate=True)
                 raw_mode = raw_message.get("mode", "default")
-                models_processing_start_time = time.time()
-                # Process image using the model
+                models_processing_start_time = time.monotonic()
                 obstacles = await blind_algo.image_processing(
-                    image_bytes = image_bytes,
-                    glasses_mode=raw_mode
+                    image_bytes=image_bytes,
+                    glasses_mode=raw_mode,
+                    expires_at=expires_at,
+                    is_superseded=lambda: count != raw_count,
                 )
-                models_processing_end_time = time.time() - models_processing_start_time
-                logger.info(f" Model processing time: {models_processing_end_time:.3f}s | 模型处理时间: {models_processing_end_time:.3f}秒")
+                models_processing_end_time = time.monotonic() - models_processing_start_time
                 gaojinwei_time = str(datetime.now())[11:23]
-                logger.info(f"The time I sent Glasses is : {gaojinwei_time}")
-                # Prepare response
                 response = {
                     "audio": obstacles.audio_bytes,
                     'text_command': obstacles.answer,
@@ -133,39 +143,47 @@ async def blind_glasses_handler(websocket):
                     'medicine_info': obstacles.medicine_info,
                     "sending_time": gaojinwei_time
                 }
-                
-                # 保存音频文件
-                send_parse_time = time.time()
-                if obstacles.audio_bytes is not None:
-                    logger.info(f"🎵 Audio check OK (音频检查成功): {obstacles.audio_bytes[:10]}")
-                    # 调用音频保存函数
-                    # save_audio_file(obstacles.audio_bytes, client_id)
-                else:
-                    logger.info("🎵 No audio generated (未生成音频)")
-                # save_response_to_file(response)
+                send_parse_time = time.monotonic()
                 await websocket.send(json.dumps(response))
-                logger.info(" Response sent to client (响应已发送给客户端)")
-                end_overall = time.time() - code_processing_time
-                logger.info(f'The overall time of processing (Models + Sending) 处理的总体时间（模型 + 发送: {end_overall}')
-                logger.info(f'The Only sending time is 唯一发送时间是: {time.time() - send_parse_time}')
-                
-
-            except json.JSONDecodeError:
-                error_msg = "Invalid JSON format"
-                logger.error(error_msg)
-                await websocket.send(json.dumps({"error": error_msg}))
-            except base64.binascii.Error:
-                error_msg = "Invalid base64 image data"
-                logger.error(error_msg)
-                await websocket.send(json.dumps({"error": error_msg}))
-            except Exception as e:
-                logger.error("Error processing request", exc_info=True)
+                end_overall = time.monotonic() - code_processing_time
+                logger.debug("Inference %.3fs; response total %.3fs",
+                             models_processing_end_time, end_overall)
+            except StaleFrameError:
+                # A newer pending frame will be processed on the next iteration.
+                if not client_queues[client_id]:
+                    await websocket.send(json.dumps({"error": "Frame expired; send a fresh image"}))
+            except (InferenceBusy, InferenceTimeout, ValueError) as e:
+                await websocket.send(json.dumps({"error": str(e)}))
+            except websockets.exceptions.ConnectionClosed:
+                raise
+            except Exception:
+                logger.exception("Error processing request")
                 await websocket.send(json.dumps({"error": "Image processing failed"}))
 
-    except Exception as e:
-        logger.error(f"Connection error: {str(e)}", exc_info=True)
+    try:
+        heartbeat_task = asyncio.create_task(send_heartbeat(websocket))
+        receiver_task = asyncio.create_task(receive_messages())
+        processing_task = asyncio.create_task(process_messages())
+        logger.info("Connection established with device %s", websocket.remote_address)
+        # Stop all connection tasks if any one finishes or fails.
+        done, pending = await asyncio.wait(
+            {heartbeat_task, receiver_task, processing_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in done:
+            await task
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    except Exception:
+        logger.exception("Connection error")
     finally:
-        logger.info(f"Closing connection with {websocket.remote_address}")
-        if heartbeat_task:
-            heartbeat_task.cancel()
+        for task in (heartbeat_task, receiver_task, processing_task):
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (heartbeat_task, receiver_task, processing_task)
+              if task is not None),
+            return_exceptions=True,
+        )
         client_queues.pop(client_id, None)
+        logger.info("Closing connection with %s", websocket.remote_address)

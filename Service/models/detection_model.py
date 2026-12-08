@@ -75,6 +75,11 @@ class DetectionLogic(BaseDetectionModel):
             if cv2.pointPolygonTest(polygon, (x, y), False) >= 0:
                 return True
 
+        # A box can contain the whole vicinity polygon without any box corner
+        # entering it or any pair of edges crossing.
+        if any(x1 <= x <= x2 and y1 <= y <= y2 for x, y in polygon):
+            return True
+
         # Check if any edge of the box intersects with the polygon
         box_edges = [
             [(x1, y1), (x2, y1)],
@@ -139,7 +144,7 @@ class DetectionLogic(BaseDetectionModel):
         resized_frame = self.resizing_image(frame,image_width, image_height)
         vicinity_polygon, img_height, img_width , person_width, per_height, angle_width, angle_height, op_angle_width = self.define_vicinity(resized_frame,vicinity_percentage,vicinity_angle)
         # Get YOLO detections and Depth Anything detection
-        result = self.yolo(resized_frame)[0]
+        result = self.yolo(resized_frame, conf=yolo_model_confidence)[0]
         depth_np = self.depth_model.infer_image(resized_frame)
         if torch.is_tensor(depth_np):
             depth_np = depth_np.cpu().numpy()
@@ -148,27 +153,8 @@ class DetectionLogic(BaseDetectionModel):
         depth_resized = cv2.resize(depth_np, (resized_frame.shape[1], resized_frame.shape[0]))
         
         # Define allowed classes (YOLO class IDs)
-        ALLOWED_CLASSES = {
-            0: 'person',
-            1: 'bicycle',
-            2: 'car',
-            3: 'motorcycle',
-            5: 'bus',
-            11: 'stop sign',
-            12: 'parking meter',
-            13: 'bench',
-            62: 'tv',
-            63: 'laptop',
-            9: 'traffic light',
-            10: 'fire hydrant',
-            15: 'cat',
-            16: 'dog',
-            58: 'potted plant',
-            59: 'bed',
-            4: 'airplane',
-            6: 'train',
-            7: 'truck'
-        }
+        # Retain every model class, including chairs and other common obstacles.
+        ALLOWED_CLASSES = result.names
         
         # Process detections
         for count, box in enumerate(result.boxes):
@@ -176,17 +162,17 @@ class DetectionLogic(BaseDetectionModel):
             class_id = int(box.cls[0])
             confidence = float(box.conf[0])
             
-            # Skip if class not in allowed list or confidence < 0.7
-            if class_id not in ALLOWED_CLASSES or confidence < yolo_model_confidence:
+            if confidence < yolo_model_confidence:
                 continue
             
-            label = ALLOWED_CLASSES[class_id]  # Get label from allowed classes
+            label = ALLOWED_CLASSES.get(class_id, f'obstacle_{class_id}')
 
             center_x = (x1 + x2) // 2
             center_y = (y1 + y2) // 2
 
             # Get depth at object center
-            window = depth_resized[center_y-2:center_y+3, center_x-2:center_x+3]  # 5x5
+            window = depth_resized[max(0, center_y-2):center_y+3,
+                                   max(0, center_x-2):center_x+3]
             depth_value = float(np.median(window)) if window.size > 0 else -1
             depth_value = round(depth_value, 2)
             is_inside = self.is_box_intersecting_polygon((x1, y1, x2, y2), vicinity_polygon)
